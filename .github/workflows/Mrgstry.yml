@@ -1,0 +1,180 @@
+# Secret (optional): GF_TOKEN = your GoFile account token. Required only when folder_id is set.
+name: Story ZIP to one video to GoFile
+
+on:
+  workflow_dispatch:
+    inputs:
+      gofile_url:
+        description: "GoFile link to the ZIP (https://gofile.io/d/xxxxxx)"
+        required: true
+      folder_path:
+        description: "Folder inside the unzipped ZIP that holds the media (. = top level / auto-detect)"
+        default: "."
+      output_name:
+        description: "Output file name"
+        default: "merged.mp4"
+      folder_id:
+        description: "GoFile folder ID to upload into (empty = no folder)"
+        required: false
+      resolution:
+        description: "Output size WxH"
+        default: "1080x1920"
+      fps:
+        description: "Output fps"
+        default: "30"
+      image_seconds:
+        description: "Seconds each image is shown"
+        default: "5"
+
+permissions: {}
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOFILE_URL: ${{ inputs.gofile_url }}
+      FOLDER_PATH: ${{ inputs.folder_path }}
+      OUTPUT_NAME: ${{ inputs.output_name }}
+      FOLDER_ID: ${{ inputs.folder_id }}
+      RESOLUTION: ${{ inputs.resolution }}
+      FPS: ${{ inputs.fps }}
+      IMG_SEC: ${{ inputs.image_seconds }}
+      GF_TOKEN: ${{ secrets.GF_TOKEN }}
+    steps:
+      - name: Check inputs
+        run: |
+          [[ "$GOFILE_URL" =~ ^https://(www\.)?gofile\.io/d/[A-Za-z0-9]+ ]] || { echo "::error::gofile_url must look like https://gofile.io/d/XXXXXX"; exit 1; }
+          if [ -n "$FOLDER_ID" ] && [ -z "$GF_TOKEN" ]; then
+            echo "::error::folder_id needs the GF_TOKEN repository secret (your GoFile account token)"; exit 1
+          fi
+
+      - name: Install ffmpeg + yt-dlp (nightly)
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y -qq ffmpeg jq unzip
+          sudo curl -fsSL --retry 5 https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
+          sudo chmod a+rx /usr/local/bin/yt-dlp
+          yt-dlp --version
+          ffmpeg -version | sed -n 1p
+
+      - name: Download + unzip
+        run: |
+          retry() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::attempt $n failed, retrying"; sleep $((n*20)); done; return 1; }
+          mkdir -p dl extracted
+          retry yt-dlp --compat-options allow-unsafe-ext --retries 10 --newline --progress-delta 20 -P dl -o '%(title)s.%(ext)s' "$GOFILE_URL"
+          found=0
+          for f in dl/*; do
+            if unzip -l "$f" >/dev/null 2>&1; then
+              unzip -q -o "$f" -d extracted || [ $? -eq 1 ]
+              found=1
+            fi
+          done
+          [ "$found" = 1 ] || { echo "::error::no ZIP found behind that GoFile link"; ls -la dl; exit 1; }
+          rm -rf dl
+          echo "::group::Folders inside the ZIP"
+          find extracted -maxdepth 3 -type d | sort | head -100
+          echo "::endgroup::"
+
+      - name: Merge with ffmpeg
+        run: |
+          python3 -u - <<'PY'
+          import os, re, shutil, subprocess, sys
+
+          env = os.environ
+          root = os.path.realpath("extracted")
+          SRC = os.path.realpath(os.path.join(root, env["FOLDER_PATH"].strip().strip("/") or "."))
+          if not (SRC == root or SRC.startswith(root + os.sep)) or not os.path.isdir(SRC):
+              sys.exit(f"folder_path '{env['FOLDER_PATH']}' does not exist inside the ZIP")
+          W, H = (int(x) // 2 * 2 for x in env["RESOLUTION"].lower().split("x"))
+          FPS, IMG_SEC = float(env["FPS"]), float(env["IMG_SEC"])
+
+          name = os.path.basename(env["OUTPUT_NAME"].strip())
+          name = re.sub(r"\.(mp4|mov|mkv|m4v|webm|avi)$", "", name, flags=re.I)
+          name = re.sub(r"[^\w .()\[\]-]", "_", name) or "merged"
+          os.makedirs("out", exist_ok=True)
+          OUT = f"out/{name}.mp4"
+
+          IMG = {".jpg", ".jpeg", ".png", ".webp"}
+          VID = {".mp4", ".mov", ".m4v", ".mkv", ".webm"}
+          nat = lambda s: [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]  # 2 before 10
+          media = lambda d: sorted((f for f in os.listdir(d)
+                                    if not f.startswith(".") and os.path.isfile(os.path.join(d, f))
+                                    and os.path.splitext(f)[1].lower() in IMG | VID), key=nat)
+          files = media(SRC)
+          if not files:
+              cands = {d: len(m) for d, _, _ in os.walk(root) if (m := media(d))}
+              if SRC == root and len(cands) == 1:
+                  SRC = next(iter(cands))
+                  files = media(SRC)
+                  print(f"Auto-picked folder: {os.path.relpath(SRC, root)}")
+              else:
+                  print("No images/videos in the chosen folder. Folders that have some:")
+                  for d, n in sorted(cands.items()):
+                      print(f"  {os.path.relpath(d, root)}  ({n} files)")
+                  sys.exit(1)
+          print(f"{len(files)} files: {files[0]} ... {files[-1]}")
+
+          vf = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,fps={FPS:g},format=yuv420p")
+          enc = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+                 "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+          mute = ["-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo"]
+
+          def has_audio(p):
+              r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a",
+                                  "-show_entries", "stream=index", "-of", "csv=p=0", p],
+                                 capture_output=True, text=True)
+              return bool(r.stdout.strip())
+
+          os.makedirs("norm", exist_ok=True)
+          done = []
+          print("::group::Converting clips")
+          for i, f in enumerate(files, 1):
+              src, dst = os.path.join(SRC, f), f"norm/{i:04d}.mp4"
+              print(f"[{i}/{len(files)}] {f}")
+              if os.path.splitext(f)[1].lower() in IMG:
+                  inp = ["-loop", "1", "-framerate", f"{FPS:g}", "-i", src] + mute + ["-t", f"{IMG_SEC:g}"]
+              elif has_audio(src):
+                  inp = ["-i", src]
+              else:
+                  inp = ["-i", src] + mute + ["-shortest"]
+              r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error"] + inp + ["-vf", vf] + enc + [dst],
+                                 capture_output=True, text=True)
+              if r.returncode:
+                  print(f"  SKIPPED: {r.stderr[-300:]}")
+                  continue
+              done.append(dst)
+          print("::endgroup::")
+          if not done:
+              sys.exit("No clip could be converted")
+
+          with open("norm/list.txt", "w") as fh:
+              fh.write("".join(f"file '{os.path.abspath(p)}'\n" for p in done))
+          subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "concat", "-safe", "0",
+                          "-i", "norm/list.txt", "-c", "copy", "-movflags", "+faststart", OUT], check=True)
+          shutil.rmtree("norm")
+          print(f"Done: {OUT} ({os.path.getsize(OUT)/1e6:.0f} MB, {len(done)}/{len(files)} clips)")
+          with open(env["GITHUB_ENV"], "a") as g:
+              g.write(f"OUT_FILE={OUT}\n")
+          PY
+
+      - name: Upload to GoFile
+        run: |
+          retry() { local n; for n in 1 2 3 4 5; do "$@" && return 0; echo "::warning::attempt $n failed, retrying"; sleep $((n*20)); done; return 1; }
+          upload() {
+            rm -f resp.json
+            local a=(-sS -X POST https://upload.gofile.io/uploadfile -F "file=@$OUT_FILE" -o resp.json)
+            [ -z "$GF_TOKEN" ] || a+=(-H "Authorization: Bearer $GF_TOKEN")
+            [ -z "$FOLDER_ID" ] || a+=(-F "folderId=$FOLDER_ID")
+            if curl "${a[@]}" && jq -e '.status == "ok"' resp.json >/dev/null 2>&1; then return 0; fi
+            cat resp.json 2>/dev/null; echo
+            return 1
+          }
+          retry upload
+          link=$(jq -r '.data.downloadPage' resp.json)
+          echo "::notice title=GoFile::$link"
+          echo "Uploaded: $link" >> "$GITHUB_STEP_SUMMARY"
