@@ -1,6 +1,6 @@
 # GoFile video -> AI upscale (Real-ESRGAN, split over parallel runners) -> 1080p / 4K -> GoFile
 # Secret (optional): GF_TOKEN   Variable (optional): GF_WT_SALT (same as your other workflow)
-name: AI Video Upscale to GoFile
+name:  Upcvscale to GoFile
 
 on:
   workflow_dispatch:
